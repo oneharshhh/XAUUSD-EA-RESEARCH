@@ -6,7 +6,7 @@
 //+------------------------------------------------------------------+
 #property strict
 #property version   "2.00"
-#property description "XAUUSD EA V2 - safety patch candidate; UNCOMPILED; demo only"
+#property description "XAUUSD EA V2 - Variant B diagnostic logging build; demo only; compile before use"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -473,8 +473,18 @@ bool SubmitEntry(int direction,bool fullAlignment)
 
 void DetectM30Breakout()
 {
-   MqlRates m30[]; if(!ReadRates(PERIOD_M30,InpM30BreakoutLookback+3,m30)) return;
-   double atr=0; if(!GetATR(PERIOD_M30,1,atr)) return;
+   MqlRates m30[];
+   if(!ReadRates(PERIOD_M30,InpM30BreakoutLookback+3,m30))
+   {
+      PrintFormat("DIAG_M30 history_unavailable lookback=%d",InpM30BreakoutLookback+3);
+      return;
+   }
+   double atr=0;
+   if(!GetATR(PERIOD_M30,1,atr))
+   {
+      Print("DIAG_M30 ATR_unavailable");
+      return;
+   }
    double priorHigh=-DBL_MAX,priorLow=DBL_MAX;
    for(int i=2;i<InpM30BreakoutLookback+2;i++){ priorHigh=MathMax(priorHigh,m30[i].high); priorLow=MathMin(priorLow,m30[i].low); }
    double buffer=atr*InpBreakoutATRBuffer;
@@ -491,11 +501,21 @@ void DetectM30Breakout()
       g_setup=SETUP_WAIT_RETEST_SELL; g_setupLevel=priorLow; g_setupBarTime=m30[1].time; g_setupBarsElapsed=0;
       PrintFormat("SETUP_SELL breakout close=%.*f level=%.*f fullHTF=%s",DigitsCount(),m30[1].close,DigitsCount(),priorLow,full?"yes":"no");
    }
+   else
+   {
+      PrintFormat("DIAG_M30 no_breakout close=%.*f priorHigh=%.*f priorLow=%.*f atr=%.*f buffer=%.*f",
+         DigitsCount(),m30[1].close,DigitsCount(),priorHigh,DigitsCount(),priorLow,
+         DigitsCount(),atr,DigitsCount(),buffer);
+   }
 }
 
 void ProcessM15Close()
 {
-   if(g_setup==SETUP_NONE) return;
+   if(g_setup==SETUP_NONE)
+   {
+      Print("DIAG_M15 candle_processed setup=NONE; waiting_for_M30_breakout");
+      return;
+   }
    g_setupBarsElapsed++;
    if(g_setupBarsElapsed>InpSetupExpiryM15Bars){ Print("SETUP_EXPIRED"); g_setup=SETUP_NONE; return; }
    int dir=(g_setup==SETUP_WAIT_RETEST_BUY || g_setup==SETUP_WAIT_CONFIRM_BUY)?1:-1;
@@ -633,8 +653,18 @@ void OnTick()
    LoadOrResetDay();
    ManagePositions();
    EnforceDailyLossLimit();
-   if(IsNewBar(PERIOD_M30,g_lastM30Open)) DetectM30Breakout();
-   if(IsNewBar(PERIOD_M15,g_lastM15Open)) ProcessM15Close();
+   bool newM30=IsNewBar(PERIOD_M30,g_lastM30Open);
+   bool newM15=IsNewBar(PERIOD_M15,g_lastM15Open);
+   if(newM30)
+   {
+      PrintFormat("DIAG_BAR timeframe=M30 bar_open=%s",TimeToString(g_lastM30Open,TIME_DATE|TIME_MINUTES));
+      DetectM30Breakout();
+   }
+   if(newM15)
+   {
+      PrintFormat("DIAG_BAR timeframe=M15 bar_open=%s setup_state=%d",TimeToString(g_lastM15Open,TIME_DATE|TIME_MINUTES),(int)g_setup);
+      ProcessM15Close();
+   }
    Dashboard();
 }
 
