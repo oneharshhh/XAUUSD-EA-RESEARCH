@@ -1,6 +1,6 @@
 //+------------------------------------------------------------------+
 //| XAUUSD_EA_V2.mq5                                                 |
-//| V2 implementation baseline - DEMO ONLY                          |
+//| V2 Variant B safety candidate - UNCOMPILED - DEMO ONLY          |
 //| H4/H1 context, M30 breakout, M15 retest/confirmation             |
 //| IMPORTANT: Review and compile in MetaEditor before any use.       |
 //+------------------------------------------------------------------+
@@ -17,7 +17,7 @@ enum SETUP_STATE { SETUP_NONE=0, SETUP_WAIT_RETEST_BUY=1, SETUP_WAIT_RETEST_SELL
 input string          InpTradeSymbol="";                 // Blank = chart symbol
 input ulong           InpMagic=26101201;
 input bool            InpDemoOnly=true;                   // Block real accounts
-input EXIT_VARIANT    InpExitVariant=VARIANT_A_FIXED_2R_TRAIL;
+input EXIT_VARIANT    InpExitVariant=VARIANT_B_TRAIL_ONLY; // V2 Variant B default: no fixed TP
 input double          InpRiskPerTradePct=0.50;            // Maximum planned cash risk
 input double          InpDailyLossLimitPct=5.0;
 input double          InpDailyProfitLockPct=8.0;
@@ -443,18 +443,30 @@ bool SubmitEntry(int direction,bool fullAlignment)
    PrintFormat("ENTRY_RESULT sent=%s ret=%u desc=%s lots=%.3f risk=%.2f sl=%.*f tp=%.*f tier=%s",
                sent?"true":"false",rc,trade.ResultRetcodeDescription(),lots,riskMoney,DigitsCount(),sl,DigitsCount(),tp,fullAlignment?"FULL":"PARTIAL");
    if(!sent || (rc!=TRADE_RETCODE_DONE && rc!=TRADE_RETCODE_DONE_PARTIAL && rc!=TRADE_RETCODE_PLACED)) return false;
-   // Persist the original entry-to-SL distance so trailing does not distort R calculations.
-   ulong deal=trade.ResultDeal();
-   if(deal>0 && HistoryDealSelect(deal))
+   // Persist initial R from the actual filled position price and its initial SL, not the requested quote.
+   bool riskSaved=false;
+   for(int pi=PositionsTotal()-1;pi>=0;pi--)
    {
-      long posId=HistoryDealGetInteger(deal,DEAL_POSITION_ID);
-      if(posId>0)
+      ulong positionTicket=PositionGetTicket(pi);
+      if(positionTicket==0) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=g_symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      long posId=PositionGetInteger(POSITION_IDENTIFIER);
+      double filledOpen=PositionGetDouble(POSITION_PRICE_OPEN);
+      double filledSL=PositionGetDouble(POSITION_SL);
+      if(posId>0 && filledOpen>0 && filledSL>0)
       {
          string riskKey=StateKey(StringFormat("R_%I64d",posId));
-         GlobalVariableSet(riskKey,MathAbs(entry-sl));
-         GlobalVariablesFlush();
+         if(GlobalVariableSet(riskKey,MathAbs(filledOpen-filledSL))!=0)
+         {
+            GlobalVariablesFlush();
+            riskSaved=true;
+         }
       }
+      break;
    }
+   if(!riskSaved)
+      Print("CRITICAL_MANAGEMENT_STATE: accepted entry but initial R could not be persisted; management will invoke fail-safe if position is found.");
    g_tradesToday++; g_cooldownUntil=TimeCurrent()+InpCooldownMinutes*60; g_setup=SETUP_NONE; SaveState();
    return true;
 }
@@ -487,6 +499,11 @@ void ProcessM15Close()
    g_setupBarsElapsed++;
    if(g_setupBarsElapsed>InpSetupExpiryM15Bars){ Print("SETUP_EXPIRED"); g_setup=SETUP_NONE; return; }
    int dir=(g_setup==SETUP_WAIT_RETEST_BUY || g_setup==SETUP_WAIT_CONFIRM_BUY)?1:-1;
+   MqlRates sequenceRates[];
+   if(!ReadRates(PERIOD_M15,2,sequenceRates)) { g_setup=SETUP_NONE; return; }
+   datetime breakoutCloseTime=g_setupBarTime+PeriodSeconds(PERIOD_M30);
+   // Do not treat an M15 candle that closed at/before the M30 breakout close as its retest.
+   if(sequenceRates[1].time+PeriodSeconds(PERIOD_M15)<=breakoutCloseTime) return;
    if(g_setup==SETUP_WAIT_RETEST_BUY || g_setup==SETUP_WAIT_RETEST_SELL)
    {
       if(RetestTouched(dir,g_setupLevel))
@@ -533,9 +550,14 @@ void ManagePositions()
       double initialRisk=GlobalVariableCheck(riskKey)?GlobalVariableGet(riskKey):0.0;
       if(initialRisk<=0)
       {
-         // Fail closed on R-based management if original risk cannot be recovered.
-         // Existing protective SL remains in place; log for manual demo review.
-         PrintFormat("MANAGEMENT_WARNING: original risk missing for position %I64d; R-based trailing paused",posId);
+         // Without original R, BE/trailing cannot be computed reliably. Fail safe rather than leave
+         // the position unmanaged; closure may still be rejected and is never guaranteed.
+         PrintFormat("CRITICAL_MANAGEMENT_STATE: original R missing for position %I64d; requesting close",posId);
+         bool closeRequested=trade.PositionClose(ticket);
+         uint closeRetcode=trade.ResultRetcode();
+         if(!closeRequested || (closeRetcode!=TRADE_RETCODE_DONE && closeRetcode!=TRADE_RETCODE_DONE_PARTIAL))
+            PrintFormat("MISSING_R_CLOSE_NOT_CONFIRMED ticket=%I64u requested=%s ret=%u %s",
+                        ticket,closeRequested?"true":"false",closeRetcode,trade.ResultRetcodeDescription());
          continue;
       }
       double r=pt==POSITION_TYPE_BUY?(current-open)/initialRisk:(open-current)/initialRisk;
