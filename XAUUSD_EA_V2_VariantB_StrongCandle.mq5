@@ -437,11 +437,50 @@ bool MarketEntry(int direction,const MqlRates &signal,double atr)
    }
    if(positionId>0)
    {
-      GlobalVariableSet(StateKey(StringFormat("R_%I64u",positionId)),MathAbs(fill-sl));
+      // Recalculate risk from the observed fill. If slippage pushes risk above budget,
+      // request closure instead of silently accepting excess risk.
+      double actualRiskCash=0.0;
+      if(!OrderCalcProfit(type,g_symbol,lots,fill,sl,actualRiskCash))
+      {
+         Print("CRITICAL_POST_FILL_RISK_CALC_FAIL; requesting position close");
+         trade.PositionClose(g_symbol);
+         return false;
+      }
+      actualRiskCash=MathAbs(actualRiskCash);
+      double actualBudget=AccountInfoDouble(ACCOUNT_EQUITY)*InpRiskPercent/100.0;
+      if(actualRiskCash>actualBudget+0.01)
+      {
+         PrintFormat("POST_FILL_RISK_VETO actualRisk=%.2f budget=%.2f; requesting close",actualRiskCash,actualBudget);
+         bool closeOK=trade.PositionClose(g_symbol);
+         PrintFormat("POST_FILL_RISK_CLOSE requested=%s ret=%u %s",closeOK?"true":"false",trade.ResultRetcode(),trade.ResultRetcodeDescription());
+         return false;
+      }
+      // Re-anchor the fixed 2R target to the actual fill and original stop.
+      double actualR=MathAbs(fill-sl);
+      double actualTP=direction>0?PriceUp(fill+InpTakeProfitR*actualR):PriceDown(fill-InpTakeProfitR*actualR);
+      if(!StopDistanceOK(type,fill,sl,actualTP))
+      {
+         Print("POST_FILL_TP_INVALID; requesting close rather than leave a non-2R target");
+         bool closeOK=trade.PositionClose(g_symbol);
+         PrintFormat("POST_FILL_TP_CLOSE requested=%s ret=%u %s",closeOK?"true":"false",trade.ResultRetcode(),trade.ResultRetcodeDescription());
+         return false;
+      }
+      bool tpModified=trade.PositionModify(g_symbol,sl,actualTP);
+      uint tpRet=trade.ResultRetcode();
+      if(!tpModified || (tpRet!=TRADE_RETCODE_DONE && tpRet!=TRADE_RETCODE_NO_CHANGES))
+      {
+         PrintFormat("POST_FILL_TP_MODIFY_FAILED ret=%u %s; requesting close",tpRet,trade.ResultRetcodeDescription());
+         bool closeOK=trade.PositionClose(g_symbol);
+         PrintFormat("POST_FILL_TP_FAILSAFE_CLOSE requested=%s ret=%u %s",closeOK?"true":"false",trade.ResultRetcode(),trade.ResultRetcodeDescription());
+         return false;
+      }
+      GlobalVariableSet(StateKey(StringFormat("R_%I64u",positionId)),actualR);
       GlobalVariableSet(StateKey(StringFormat("SL_%I64u",positionId)),sl);
       GlobalVariablesFlush();
+      PrintFormat("POST_FILL_VALIDATED fill=%.*f actualRisk=%.2f budget=%.2f TP=%.*f",
+         DigitsValue(),fill,actualRiskCash,actualBudget,DigitsValue(),actualTP);
    }
-   else Print("MANAGEMENT_WARNING position not visible immediately; will reconcile next tick");
+   else Print("CRITICAL_MANAGEMENT_STATE position not visible after accepted entry; no entry counted; inspect journal immediately");
    g_tradesToday++; g_cooldownUntil=TimeCurrent()+InpCooldownMinutes*60; SaveState();
    PrintFormat("ENTRY_CONFIRMED ret=%u fill=%.*f lots=%.4f riskEstimate=%.2f sl=%.*f tp=%.*f",
       rc,DigitsValue(),fill,lots,riskMoney,DigitsValue(),sl,DigitsValue(),tp);
